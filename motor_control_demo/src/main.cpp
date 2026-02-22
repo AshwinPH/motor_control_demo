@@ -1,5 +1,6 @@
 /**
  * Mechatronics Motor Controller — LilyGo T-Display (ESP32)
+ * Using external libraries for PID control and encoder handling
  *
  * Hardware:
  *   - LilyGo T-Display (ESP32 + ST7789 135x240 display)
@@ -12,19 +13,21 @@
  * Pin Map:
  *   Motor A (DRV8833):   AIN1=25, AIN2=26
  *   Motor B (DRV8833):   BIN1=27, BIN2=32
- *   Encoder A:           A=34, B=35
- *   Encoder B:           A=36, B=39
+ *   Encoder A:           ChA=34, ChB=35
+ *   Encoder B:           ChA=36, ChB=39
  *   Current Sensor A:    ADC=33
- *   Current Sensor B:    ADC=2   (use with caution – boot strapping pin)
+ *   Current Sensor B:    ADC=12  (safer than GPIO2)
  *   Pot A:               ADC=13
  *   Pot B:               ADC=15
  *   Mode Button:         GPIO0  (onboard left button)
- *   TFT:                 Managed by TFT_eSPI library (configured via User_Setup.h)
+ *   TFT:                 Managed by TFT_eSPI library
  */
 
 #include <Arduino.h>
 #include <TFT_eSPI.h>
 #include <SPI.h>
+#include <PID_v1.h>
+#include <Encoder.h>
 
 // ─────────────────────────────────────────────
 // Pin Definitions
@@ -40,7 +43,7 @@
 #define ENC_B_CH_B    39
 
 #define CURRENT_A_PIN 33
-#define CURRENT_B_PIN 2
+#define CURRENT_B_PIN 12  // Changed from GPIO2 (boot-strapping pin) to GPIO12
 
 #define POT_A_PIN     13
 #define POT_B_PIN     15
@@ -69,52 +72,53 @@ enum ControlMode {
 const char* modeNames[] = { "VELOCITY", "TORQUE" };
 
 // ─────────────────────────────────────────────
-// PID Controller
+// Encoder instances (Encoder library)
+// Declared as pointers and initialized in setup()
 // ─────────────────────────────────────────────
-struct PID {
-    float kp, ki, kd;
-    float integral    = 0.0f;
-    float prevError   = 0.0f;
-    float outputMin   = -255.0f;
-    float outputMax   =  255.0f;
-
-    float update(float setpoint, float measured, float dt) {
-        float error = setpoint - measured;
-        integral   += error * dt;
-        integral    = constrain(integral, outputMin / ki, outputMax / ki);
-        float deriv = (dt > 0) ? (error - prevError) / dt : 0.0f;
-        prevError   = error;
-        float out   = kp * error + ki * integral + kd * deriv;
-        return constrain(out, outputMin, outputMax);
-    }
-
-    void reset() { integral = 0; prevError = 0; }
-};
+Encoder* encA = nullptr;
+Encoder* encB = nullptr;
 
 // ─────────────────────────────────────────────
-// Encoder State (ISR-safe, volatile)
+// PID Variables and Instances (PID v1 library)
 // ─────────────────────────────────────────────
-volatile int32_t encCountA = 0;
-volatile int32_t encCountB = 0;
+// Velocity mode: RPM setpoint/measured → PWM output
+double setpointVelA = 0, measuredVelA = 0, outputVelA = 0;
+double setpointVelB = 0, measuredVelB = 0, outputVelB = 0;
 
-// Encoder A ISR
-void IRAM_ATTR encA_ISR() {
-    bool a = digitalRead(ENC_A_CH_A);
-    bool b = digitalRead(ENC_A_CH_B);
-    encCountA += (a == b) ? 1 : -1;
+// PID tuning constants (Kp, Ki, Kd) — adjust per your motors
+PID pidVelA(&measuredVelA, &outputVelA, &setpointVelA, 2.0, 0.5, 0.05, DIRECT);
+PID pidVelB(&measuredVelB, &outputVelB, &setpointVelB, 2.0, 0.5, 0.05, DIRECT);
+
+// Torque mode: Current setpoint/measured → PWM output
+double setpointTorA = 0, measuredTorA = 0, outputTorA = 0;
+double setpointTorB = 0, measuredTorB = 0, outputTorB = 0;
+
+PID pidTorA(&measuredTorA, &outputTorA, &setpointTorA, 50.0, 10.0, 1.0, DIRECT);
+PID pidTorB(&measuredTorB, &outputTorB, &setpointTorB, 50.0, 10.0, 1.0, DIRECT);
+
+// ─────────────────────────────────────────────
+// ADC & Current Sensing
+// ─────────────────────────────────────────────
+#define CURRENT_SCALE  1.0f         // Calibrate per your burden resistor
+#define ADC_MIDPOINT   2048         // 12-bit ADC centre (DC bias)
+#define ADC_VREF       3.3f
+#define ADC_MAX        4095.0f
+
+float readCurrentA() {
+    int raw = analogRead(CURRENT_A_PIN);
+    float v = (raw - ADC_MIDPOINT) * (ADC_VREF / ADC_MAX);
+    return v * CURRENT_SCALE; // Amps (approximate)
 }
 
-// Encoder B ISR
-void IRAM_ATTR encB_ISR() {
-    bool a = digitalRead(ENC_B_CH_A);
-    bool b = digitalRead(ENC_B_CH_B);
-    encCountB += (a == b) ? 1 : -1;
+float readCurrentB() {
+    int raw = analogRead(CURRENT_B_PIN);
+    float v = (raw - ADC_MIDPOINT) * (ADC_VREF / ADC_MAX);
+    return v * CURRENT_SCALE;
 }
 
 // ─────────────────────────────────────────────
 // Motor Driver
 // ─────────────────────────────────────────────
-// output in range [-255, 255]. Positive = forward, negative = reverse.
 void setMotorA(int output) {
     output = constrain(output, -255, 255);
     if (output >= 0) {
@@ -145,69 +149,31 @@ void brakeMotors() {
 }
 
 // ─────────────────────────────────────────────
-// Current / Torque Sensing
-// ─────────────────────────────────────────────
-// ZMCT103C: ADC reads a burden resistor voltage. 
-// Adjust CURRENT_SCALE to match your burden resistor and turns ratio.
-#define CURRENT_SCALE  0.0f + 1.0f  // placeholder — calibrate per your circuit
-#define ADC_MIDPOINT   2048          // 12-bit ADC centre (DC bias on sensor)
-#define ADC_VREF       3.3f
-#define ADC_MAX        4095.0f
-
-float readCurrentA() {
-    int raw = analogRead(CURRENT_A_PIN);
-    float v = (raw - ADC_MIDPOINT) * (ADC_VREF / ADC_MAX);
-    return v * CURRENT_SCALE; // Amps (approximate)
-}
-
-float readCurrentB() {
-    int raw = analogRead(CURRENT_B_PIN);
-    float v = (raw - ADC_MIDPOINT) * (ADC_VREF / ADC_MAX);
-    return v * CURRENT_SCALE;
-}
-
-// ─────────────────────────────────────────────
 // Globals
 // ─────────────────────────────────────────────
 TFT_eSPI tft = TFT_eSPI();
 
 ControlMode currentMode = MODE_VELOCITY;
 
-// Velocity PIDs (tune kp/ki/kd for your motors)
-PID pidVelA = {2.0f, 0.5f, 0.05f};
-PID pidVelB = {2.0f, 0.5f, 0.05f};
-
-// Torque PIDs
-PID pidTorA = {50.0f, 10.0f, 1.0f};
-PID pidTorB = {50.0f, 10.0f, 1.0f};
-
-// Encoder snapshot for velocity calculation
+// Encoder counts and velocity calculation
 int32_t prevEncA = 0, prevEncB = 0;
-float   velA_rpm = 0, velB_rpm = 0;
+float velA_rpm = 0, velB_rpm = 0;
 
-// Setpoints (mapped from pots)
-float setpointA = 0.0f;
-float setpointB = 0.0f;
-
-// Measured values
-float measuredA = 0.0f;
-float measuredB = 0.0f;
-
-// Motor outputs
+// Current/output values for display
 int outputA = 0, outputB = 0;
+float displayCurrentA = 0, displayCurrentB = 0;
 
 // Button debounce
 uint32_t lastBtnTime  = 0;
 bool     lastBtnState = HIGH;
 
-// Control loop timing
+// Timing
 uint32_t lastControlTime  = 0;
 uint32_t lastDisplayTime  = 0;
 #define CONTROL_INTERVAL_MS  10    // 100 Hz control loop
 #define DISPLAY_INTERVAL_MS  100   // 10 Hz display refresh
 
-// Encoder pulses per revolution (change for your encoder)
-#define ENC_PPR  1000.0f
+#define ENC_PPR  1000.0f            // Pulses per revolution
 
 // ─────────────────────────────────────────────
 // Display Helpers
@@ -215,6 +181,7 @@ uint32_t lastDisplayTime  = 0;
 // T-Display is 135 wide x 240 tall (portrait). We'll use landscape = 240 wide x 135 tall.
 void drawDisplay() {
     tft.fillScreen(TFT_BLACK);
+    tft.setTextFont(1);  // Ensure consistent font rendering
 
     // ── Header bar ──────────────────────────────
     tft.fillRect(0, 0, 240, 22, (currentMode == MODE_VELOCITY) ? TFT_BLUE : TFT_DARKGREEN);
@@ -230,7 +197,6 @@ void drawDisplay() {
 
     // Motor A column (left half)
     tft.drawString("MOTOR A", 4, 32);
-    tft.setTextColor(TFT_WHITE, TFT_BLACK);
 
     const char* unit = (currentMode == MODE_VELOCITY) ? "RPM" : "A  ";
 
@@ -239,18 +205,24 @@ void drawDisplay() {
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("SET:", 4, 48);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%+6.1f %s", setpointA, unit);
-    tft.drawString(buf, 36, 48);
+    if (currentMode == MODE_VELOCITY) {
+        snprintf(buf, sizeof(buf), "%+6.1f %s", setpointVelA, unit);
+        tft.drawString(buf, 36, 48);
+        snprintf(buf, sizeof(buf), "%+6.1f %s", measuredVelA, unit);
+    } else {
+        snprintf(buf, sizeof(buf), "%+6.1f %s", setpointTorA, unit);
+        tft.drawString(buf, 36, 48);
+        snprintf(buf, sizeof(buf), "%+6.1f %s", measuredTorA, unit);
+    }
 
     // Measured A
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("ACT:", 4, 62);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%+6.1f %s", measuredA, unit);
     tft.drawString(buf, 36, 62);
 
     // Error A
-    float errA = setpointA - measuredA;
+    float errA = (currentMode == MODE_VELOCITY) ? (setpointVelA - measuredVelA) : (setpointTorA - measuredTorA);
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("ERR:", 4, 76);
     tft.setTextColor((abs(errA) > 5.0f) ? TFT_RED : TFT_GREEN, TFT_BLACK);
@@ -275,16 +247,22 @@ void drawDisplay() {
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("SET:", 124, 48);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%+6.1f %s", setpointB, unit);
-    tft.drawString(buf, 156, 48);
+    if (currentMode == MODE_VELOCITY) {
+        snprintf(buf, sizeof(buf), "%+6.1f %s", setpointVelB, unit);
+        tft.drawString(buf, 156, 48);
+        snprintf(buf, sizeof(buf), "%+6.1f %s", measuredVelB, unit);
+    } else {
+        snprintf(buf, sizeof(buf), "%+6.1f %s", setpointTorB, unit);
+        tft.drawString(buf, 156, 48);
+        snprintf(buf, sizeof(buf), "%+6.1f %s", measuredTorB, unit);
+    }
 
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("ACT:", 124, 62);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%+6.1f %s", measuredB, unit);
     tft.drawString(buf, 156, 62);
 
-    float errB = setpointB - measuredB;
+    float errB = (currentMode == MODE_VELOCITY) ? (setpointVelB - measuredVelB) : (setpointTorB - measuredTorB);
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("ERR:", 124, 76);
     tft.setTextColor((abs(errB) > 5.0f) ? TFT_RED : TFT_GREEN, TFT_BLACK);
@@ -299,11 +277,11 @@ void drawDisplay() {
     tft.fillRect(156, 86, barWB, 9, barColB);
 
     // ── Footer: hint ─────────────────────────────
-    tft.fillRect(0, 125, 240, 10, TFT_NAVY);
+    tft.fillRect(0, 120, 240, 15, TFT_NAVY);
     tft.setTextColor(TFT_LIGHTGREY, TFT_NAVY);
     tft.setTextDatum(MC_DATUM);
     tft.setTextSize(1);
-    tft.drawString("BTN0: switch mode  |  POTs: setpoint", 120, 130);
+    tft.drawString("Press B0 to switch mode", 120, 128);
 }
 
 // ─────────────────────────────────────────────
@@ -311,18 +289,35 @@ void drawDisplay() {
 // ─────────────────────────────────────────────
 void setup() {
     Serial.begin(115200);
+    delay(100);  // Let serial stabilize
 
-    // ── TFT ─────────────────────────────────────
+    // ── Backlight GPIO ──────────────────────────
+    // LilyGo T-Display backlight on GPIO4, active HIGH
+    pinMode(4, OUTPUT);
+    digitalWrite(4, LOW);   // Start with backlight off
+    delay(50);
+
+    // ── TFT Initialization ───────────────────────
     tft.init();
-    tft.setRotation(1);   // landscape
+    delay(200);  // Wait for display to stabilize
+    
+    // Enable backlight after init
+    digitalWrite(4, HIGH);
+    delay(100);
+    
+    tft.setRotation(1);   // landscape (240 wide x 135 tall)
     tft.fillScreen(TFT_BLACK);
+    delay(50);
+    
     tft.setTextFont(1);
     tft.setTextSize(2);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
     tft.setTextDatum(MC_DATUM);
     tft.drawString("Motor Ctrl", 120, 50);
     tft.setTextSize(1);
-    tft.drawString("Initialising...", 120, 80);
+    tft.setTextColor(TFT_CYAN, TFT_BLACK);
+    tft.drawString("Initialising...", 120, 85);
+    delay(100);
 
     // ── ADC resolution ───────────────────────────
     analogReadResolution(12);
@@ -338,22 +333,37 @@ void setup() {
     ledcAttachPin(MOTOR_B_IN1, PWM_CH_B1);
     ledcAttachPin(MOTOR_B_IN2, PWM_CH_B2);
 
-    // ── Encoders ─────────────────────────────────
-    pinMode(ENC_A_CH_A, INPUT_PULLUP);
-    pinMode(ENC_A_CH_B, INPUT_PULLUP);
-    pinMode(ENC_B_CH_A, INPUT_PULLUP);
-    pinMode(ENC_B_CH_B, INPUT_PULLUP);
-    attachInterrupt(digitalPinToInterrupt(ENC_A_CH_A), encA_ISR, CHANGE);
-    attachInterrupt(digitalPinToInterrupt(ENC_B_CH_A), encB_ISR, CHANGE);
-
     // ── Button ───────────────────────────────────
     pinMode(MODE_BTN_PIN, INPUT_PULLUP);
+
+    // ── Encoder initialization (after GPIO setup) ──
+    // Initialize encoder library instances with error handling
+    delay(50);  // Wait for GPIO ISR service to stabilize
+    encA = new Encoder(ENC_A_CH_A, ENC_A_CH_B);
+    encB = new Encoder(ENC_B_CH_A, ENC_B_CH_B);
+    delay(50);
+
+    // ── Configure PID controllers ───────────────
+    // Set PID output limits to motor PWM range
+    pidVelA.SetOutputLimits(-255, 255);
+    pidVelB.SetOutputLimits(-255, 255);
+    pidTorA.SetOutputLimits(-255, 255);
+    pidTorB.SetOutputLimits(-255, 255);
+
+    // Enable PID controllers
+    pidVelA.SetMode(AUTOMATIC);
+    pidVelB.SetMode(AUTOMATIC);
+    pidTorA.SetMode(AUTOMATIC);
+    pidTorB.SetMode(AUTOMATIC);
 
     // ── Initial brake ────────────────────────────
     brakeMotors();
 
     delay(800);
     drawDisplay();
+
+    Serial.println("[SETUP] Motor controller initialized");
+    Serial.printf("[MODE] Starting in %s mode\n", modeNames[currentMode]);
 }
 
 // ─────────────────────────────────────────────
@@ -367,13 +377,20 @@ void loop() {
     if (btnState == LOW && lastBtnState == HIGH && (now - lastBtnTime) > 300) {
         lastBtnTime = now;
         currentMode = (ControlMode)((currentMode + 1) % MODE_COUNT);
-        // Reset PIDs and encoder counts on mode switch
-        pidVelA.reset(); pidVelB.reset();
-        pidTorA.reset(); pidTorB.reset();
-        noInterrupts();
-        encCountA = 0; encCountB = 0;
-        interrupts();
-        prevEncA = 0; prevEncB = 0;
+
+        // Disable PIDs and reset encoders on mode switch
+        pidVelA.SetMode(MANUAL);
+        pidVelB.SetMode(MANUAL);
+        pidTorA.SetMode(MANUAL);
+        pidTorB.SetMode(MANUAL);
+        outputVelA = outputVelB = 0;
+        outputTorA = outputTorB = 0;
+
+        if (encA) encA->write(0);
+        if (encB) encB->write(0);
+        prevEncA = prevEncB = 0;
+        velA_rpm = velB_rpm = 0;
+
         brakeMotors();
         Serial.printf("[MODE] Switched to %s\n", modeNames[currentMode]);
     }
@@ -389,15 +406,19 @@ void loop() {
         int rawPotB = analogRead(POT_B_PIN);
 
         if (currentMode == MODE_VELOCITY) {
-            // Map pot 0–4095 → -500 to +500 RPM
-            setpointA = map(rawPotA, 0, 4095, -500, 500);
-            setpointB = map(rawPotB, 0, 4095, -500, 500);
+            // Velocity control mode
+            pidVelA.SetMode(AUTOMATIC);
+            pidVelB.SetMode(AUTOMATIC);
+            pidTorA.SetMode(MANUAL);
+            pidTorB.SetMode(MANUAL);
 
-            // Compute velocity from encoder
-            noInterrupts();
-            int32_t cntA = encCountA;
-            int32_t cntB = encCountB;
-            interrupts();
+            // Map pot 0–4095 → -500 to +500 RPM
+            setpointVelA = map(rawPotA, 0, 4095, -500, 500);
+            setpointVelB = map(rawPotB, 0, 4095, -500, 500);
+
+            // Read encoder counts and compute velocity
+            int32_t cntA = (encA) ? encA->read() : 0;
+            int32_t cntB = (encB) ? encB->read() : 0;
 
             int32_t deltaA = cntA - prevEncA;
             int32_t deltaB = cntB - prevEncB;
@@ -405,25 +426,41 @@ void loop() {
             prevEncB = cntB;
 
             // RPM = (pulses / PPR) / dt * 60
-            velA_rpm = (deltaA / ENC_PPR) / dt * 60.0f;
-            velB_rpm = (deltaB / ENC_PPR) / dt * 60.0f;
+            if (dt > 0) {
+                velA_rpm = (deltaA / ENC_PPR) / dt * 60.0f;
+                velB_rpm = (deltaB / ENC_PPR) / dt * 60.0f;
+            }
 
-            measuredA = velA_rpm;
-            measuredB = velB_rpm;
+            measuredVelA = velA_rpm;
+            measuredVelB = velB_rpm;
 
-            outputA = (int)pidVelA.update(setpointA, measuredA, dt);
-            outputB = (int)pidVelB.update(setpointB, measuredB, dt);
+            // Compute PID outputs
+            pidVelA.Compute();
+            pidVelB.Compute();
+
+            outputA = (int)outputVelA;
+            outputB = (int)outputVelB;
 
         } else { // MODE_TORQUE
+            // Torque control mode (current feedback)
+            pidVelA.SetMode(MANUAL);
+            pidVelB.SetMode(MANUAL);
+            pidTorA.SetMode(AUTOMATIC);
+            pidTorB.SetMode(AUTOMATIC);
+
             // Map pot → -2.0 to +2.0 A torque setpoint
-            setpointA = (rawPotA / 4095.0f) * 4.0f - 2.0f;
-            setpointB = (rawPotB / 4095.0f) * 4.0f - 2.0f;
+            setpointTorA = (rawPotA / 4095.0f) * 4.0f - 2.0f;
+            setpointTorB = (rawPotB / 4095.0f) * 4.0f - 2.0f;
 
-            measuredA = readCurrentA();
-            measuredB = readCurrentB();
+            measuredTorA = readCurrentA();
+            measuredTorB = readCurrentB();
 
-            outputA = (int)pidTorA.update(setpointA, measuredA, dt);
-            outputB = (int)pidTorB.update(setpointB, measuredB, dt);
+            // Compute PID outputs
+            pidTorA.Compute();
+            pidTorB.Compute();
+
+            outputA = (int)outputTorA;
+            outputB = (int)outputTorB;
         }
 
         setMotorA(outputA);
