@@ -66,10 +66,11 @@
 enum ControlMode {
     MODE_VELOCITY = 0,
     MODE_TORQUE   = 1,
-    MODE_COUNT    = 2
+    MODE_MANUAL   = 2,
+    MODE_COUNT    = 3
 };
 
-const char* modeNames[] = { "VELOCITY", "TORQUE" };
+const char* modeNames[] = { "VELOCITY", "TORQUE", "MANUAL" };
 
 // ─────────────────────────────────────────────
 // Encoder instances (Encoder library)
@@ -171,7 +172,7 @@ bool     lastBtnState = HIGH;
 uint32_t lastControlTime  = 0;
 uint32_t lastDisplayTime  = 0;
 #define CONTROL_INTERVAL_MS  10    // 100 Hz control loop
-#define DISPLAY_INTERVAL_MS  100   // 10 Hz display refresh
+#define DISPLAY_INTERVAL_MS  250   // 4 Hz display refresh (reduced flicker)
 
 #define ENC_PPR  1000.0f            // Pulses per revolution
 
@@ -180,7 +181,6 @@ uint32_t lastDisplayTime  = 0;
 // ─────────────────────────────────────────────
 // T-Display is 135 wide x 240 tall (portrait). We'll use landscape = 240 wide x 135 tall.
 void drawDisplay() {
-    tft.fillScreen(TFT_BLACK);
     tft.setTextFont(1);  // Ensure consistent font rendering
 
     // ── Header bar ──────────────────────────────
@@ -198,7 +198,7 @@ void drawDisplay() {
     // Motor A column (left half)
     tft.drawString("MOTOR A", 4, 32);
 
-    const char* unit = (currentMode == MODE_VELOCITY) ? "RPM" : "A  ";
+    const char* unit = (currentMode == MODE_VELOCITY) ? "RPM" : (currentMode == MODE_TORQUE) ? "A  " : "%  ";
 
     char buf[32];
     // Setpoint A
@@ -209,10 +209,14 @@ void drawDisplay() {
         snprintf(buf, sizeof(buf), "%+6.1f %s", setpointVelA, unit);
         tft.drawString(buf, 36, 48);
         snprintf(buf, sizeof(buf), "%+6.1f %s", measuredVelA, unit);
-    } else {
+    } else if (currentMode == MODE_TORQUE) {
         snprintf(buf, sizeof(buf), "%+6.1f %s", setpointTorA, unit);
         tft.drawString(buf, 36, 48);
         snprintf(buf, sizeof(buf), "%+6.1f %s", measuredTorA, unit);
+    } else { // MODE_MANUAL
+        snprintf(buf, sizeof(buf), "%+6.1f %s", (float)outputA, unit);
+        tft.drawString(buf, 36, 48);
+        snprintf(buf, sizeof(buf), "%+6.1f %s", displayCurrentA, unit);
     }
 
     // Measured A
@@ -221,12 +225,18 @@ void drawDisplay() {
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
     tft.drawString(buf, 36, 62);
 
-    // Error A
-    float errA = (currentMode == MODE_VELOCITY) ? (setpointVelA - measuredVelA) : (setpointTorA - measuredTorA);
+    // Error A or RPM for manual mode
+    float errA = (currentMode == MODE_VELOCITY) ? (setpointVelA - measuredVelA) : 
+                 (currentMode == MODE_TORQUE) ? (setpointTorA - measuredTorA) : 
+                 velA_rpm;  // Show RPM in manual mode
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("ERR:", 4, 76);
-    tft.setTextColor((abs(errA) > 5.0f) ? TFT_RED : TFT_GREEN, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%+6.1f %s", errA, unit);
+    tft.setTextColor((currentMode == MODE_MANUAL) ? TFT_CYAN : ((abs(errA) > 5.0f) ? TFT_RED : TFT_GREEN), TFT_BLACK);
+    if (currentMode == MODE_MANUAL) {
+        snprintf(buf, sizeof(buf), "%+6.1f RPM", velA_rpm);
+    } else {
+        snprintf(buf, sizeof(buf), "%+6.1f %s", errA, unit);
+    }
     tft.drawString(buf, 36, 76);
 
     // PWM bar A
@@ -251,10 +261,14 @@ void drawDisplay() {
         snprintf(buf, sizeof(buf), "%+6.1f %s", setpointVelB, unit);
         tft.drawString(buf, 156, 48);
         snprintf(buf, sizeof(buf), "%+6.1f %s", measuredVelB, unit);
-    } else {
+    } else if (currentMode == MODE_TORQUE) {
         snprintf(buf, sizeof(buf), "%+6.1f %s", setpointTorB, unit);
         tft.drawString(buf, 156, 48);
         snprintf(buf, sizeof(buf), "%+6.1f %s", measuredTorB, unit);
+    } else { // MODE_MANUAL
+        snprintf(buf, sizeof(buf), "%+6.1f %s", (float)outputB, unit);
+        tft.drawString(buf, 156, 48);
+        snprintf(buf, sizeof(buf), "%+6.1f %s", displayCurrentB, unit);
     }
 
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
@@ -262,11 +276,17 @@ void drawDisplay() {
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
     tft.drawString(buf, 156, 62);
 
-    float errB = (currentMode == MODE_VELOCITY) ? (setpointVelB - measuredVelB) : (setpointTorB - measuredTorB);
+    float errB = (currentMode == MODE_VELOCITY) ? (setpointVelB - measuredVelB) : 
+                 (currentMode == MODE_TORQUE) ? (setpointTorB - measuredTorB) : 
+                 velB_rpm;  // Show RPM in manual mode
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("ERR:", 124, 76);
-    tft.setTextColor((abs(errB) > 5.0f) ? TFT_RED : TFT_GREEN, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%+6.1f %s", errB, unit);
+    tft.setTextColor((currentMode == MODE_MANUAL) ? TFT_CYAN : ((abs(errB) > 5.0f) ? TFT_RED : TFT_GREEN), TFT_BLACK);
+    if (currentMode == MODE_MANUAL) {
+        snprintf(buf, sizeof(buf), "%+6.1f RPM", velB_rpm);
+    } else {
+        snprintf(buf, sizeof(buf), "%+6.1f %s", errB, unit);
+    }
     tft.drawString(buf, 156, 76);
 
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
@@ -359,7 +379,10 @@ void setup() {
     // ── Initial brake ────────────────────────────
     brakeMotors();
 
-    delay(800);
+    // ── Clear display once at startup ───────────
+    tft.fillScreen(TFT_BLACK);
+    delay(100);
+    
     drawDisplay();
 
     Serial.println("[SETUP] Motor controller initialized");
@@ -441,7 +464,7 @@ void loop() {
             outputA = (int)outputVelA;
             outputB = (int)outputVelB;
 
-        } else { // MODE_TORQUE
+        } else if (currentMode == MODE_TORQUE) {
             // Torque control mode (current feedback)
             pidVelA.SetMode(MANUAL);
             pidVelB.SetMode(MANUAL);
@@ -461,6 +484,36 @@ void loop() {
 
             outputA = (int)outputTorA;
             outputB = (int)outputTorB;
+
+        } else { // MODE_MANUAL
+            // Manual open-loop PWM control
+            pidVelA.SetMode(MANUAL);
+            pidVelB.SetMode(MANUAL);
+            pidTorA.SetMode(MANUAL);
+            pidTorB.SetMode(MANUAL);
+
+            // Map pot 0–4095 → -255 to +255 PWM duty cycle
+            outputA = map(rawPotA, 0, 4095, -255, 255);
+            outputB = map(rawPotB, 0, 4095, -255, 255);
+
+            // Read encoder counts and compute velocity
+            int32_t cntA = (encA) ? encA->read() : 0;
+            int32_t cntB = (encB) ? encB->read() : 0;
+
+            int32_t deltaA = cntA - prevEncA;
+            int32_t deltaB = cntB - prevEncB;
+            prevEncA = cntA;
+            prevEncB = cntB;
+
+            // RPM = (pulses / PPR) / dt * 60
+            if (dt > 0) {
+                velA_rpm = (deltaA / ENC_PPR) / dt * 60.0f;
+                velB_rpm = (deltaB / ENC_PPR) / dt * 60.0f;
+            }
+
+            // Read currents for display
+            displayCurrentA = readCurrentA();
+            displayCurrentB = readCurrentB();
         }
 
         setMotorA(outputA);
