@@ -37,8 +37,8 @@
 #define MOTOR_B_IN1   27
 #define MOTOR_B_IN2   32
 
-#define ENC_A_CH_A    34
-#define ENC_A_CH_B    35
+#define ENC_A_CH_A    37
+#define ENC_A_CH_B    38
 #define ENC_B_CH_A    36
 #define ENC_B_CH_B    39
 
@@ -436,8 +436,8 @@ void loop() {
             pidTorB.SetMode(MANUAL);
 
             // Map pot 0–4095 → -500 to +500 RPM
-            setpointVelA = map(rawPotA, 0, 4095, -500, 500);
-            setpointVelB = map(rawPotB, 0, 4095, -500, 500);
+            setpointVelA = map(rawPotA, 0, 4095, -7000, 7000);
+            setpointVelB = map(rawPotB, 0, 4095, -7000, 7000);
 
             // Read encoder counts and compute velocity
             int32_t cntA = (encA) ? encA->read() : 0;
